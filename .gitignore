@@ -1,0 +1,20 @@
+# Python environments and caches
+*_env/
+.venv/
+__pycache__/
+*.pyc
+
+# Generated logs and parameter dumps
+build_log*.txt
+td_params*.txt
+
+# TouchDesigner autosaves / backups
+Backup/
+*.toe.bak
+*.[0-9]*.toe
+
+# Captures and recordings (large)
+*.ply
+*.mcap
+*.rrd
+*.csv
