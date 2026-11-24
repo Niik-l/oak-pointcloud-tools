@@ -1,6 +1,10 @@
 r"""Build a dense point cloud in REAL COLOUR from a recording made with sai_record_colour.py.
 
-Usage: tools\sai_env\Scripts\python.exe tools\sai_colourize.py <recording folder> <output.ply> [--cell 0.01]
+Usage: tools\sai_env\Scripts\python.exe tools\sai_colourize.py <recording folder> <output.ply> [--full-depth] [--cell 0.005]
+
+--full-depth builds the cloud from every key frame's full 640x400 depth image (many times denser than the
+SDK's thinned key frame points), dropping "flying pixels" at depth edges. Merging happens as it goes, so
+tens of millions of raw points fit in memory.
 
 Run sai_fix_recording.py on the folder first (it sets the IMU orientation). This replaces `sai-cli process`:
 it replays the recording with the same settings, takes each key frame's dense points (measured from the
@@ -15,8 +19,12 @@ from spectacularAI.cli.process.process import auto_config, parse_input_dir
 
 ap = argparse.ArgumentParser()
 ap.add_argument("input"); ap.add_argument("output")
-ap.add_argument("--cell", type=float, default=0.01,
-                help="merge grid size in metres (smaller = denser, bigger file; 0 = keep every point)")
+ap.add_argument("--cell", type=float, default=None,
+                help="merge grid size in metres (default 0.01, or 0.005 with --full-depth; 0 = keep every point)")
+ap.add_argument("--full-depth", action="store_true",
+                help="build the cloud from each key frame's full 640x400 depth image instead of the SDK's thinned points")
+ap.add_argument("--edge", type=float, default=0.03, help="--full-depth: drop pixels at depth jumps above this fraction")
+ap.add_argument("--stride", type=int, default=1, help="--full-depth: use every Nth pixel (2 = quarter of the points)")
 ap.add_argument("--max-dt", type=float, default=0.1, help="max time between a key frame and its colour frame (s)")
 ap.add_argument("--min-depth", type=float, default=0.3); ap.add_argument("--max-depth", type=float, default=6.0)
 args = ap.parse_args()
@@ -51,6 +59,7 @@ config = auto_config(device_preset or "oak-d", key_frame_distance=0.05, already_
 config["parameterSets"].append("point-cloud")
 
 clouds = {}   # key frame id -> points in its camera frame (copied when first seen)
+depths = {}   # key frame id -> (uint16 depth image, depth scale, 3x3 intrinsics)   [--full-depth]
 final = {}    # key frame id -> (camera-to-world 4x4, time)
 lost = [0]; tracking = [False]
 
@@ -58,8 +67,16 @@ def on_mapping(out):
     try:
         for kf_id in out.updatedKeyFrames:
             kf = out.map.keyFrames.get(kf_id)
-            if kf and kf_id not in clouds and kf.pointCloud and not kf.pointCloud.empty():
+            if not kf: continue
+            if kf_id not in clouds and kf.pointCloud and not kf.pointCloud.empty():
                 clouds[kf_id] = np.array(kf.pointCloud.getPositionData(), np.float64)
+            if args.full_depth and kf_id not in depths:
+                fs = kf.frameSet
+                if fs.depthFrame is not None and fs.depthFrame.image is not None:
+                    uf = fs.getUndistortedFrame(fs.primaryFrame)
+                    dfr = fs.getAlignedDepthFrame(uf)
+                    depths[kf_id] = (np.array(dfr.image.toArray(), np.uint16), float(dfr.depthScale),
+                                     np.array(uf.cameraPose.camera.getIntrinsicMatrix()))
         if out.finalMap:
             for kf_id, kf in out.map.keyFrames.items():
                 pf = kf.frameSet.primaryFrame
@@ -77,17 +94,55 @@ replay.setOutputCallback(on_vio)
 replay.runReplay(); replay = None
 if not final: sys.exit("mapping produced no key frames")
 kf_t = np.array([t for _, t in final.values()])
-print(f"{len(final)} key frames ({len(clouds)} with points), time {kf_t.min():.1f}-{kf_t.max():.1f} s, "
-      f"lost tracking {lost[0]}x", flush=True)
+print(f"{len(final)} key frames ({len(clouds)} with points"
+      + (f", {len(depths)} full depth images" if args.full_depth else "")
+      + f"), time {kf_t.min():.1f}-{kf_t.max():.1f} s, lost tracking {lost[0]}x", flush=True)
+if args.full_depth and not depths: sys.exit("no depth images were available in this recording")
 
-# --- colour each key frame's points ---
-cell = args.cell
-acc = {}  # voxel key -> [sum xyz, sum rgb, n]  (kept as arrays per chunk, merged at the end)
-keys_all, xyz_all, rgb_all = [], [], []
+def depth_points(kf_id):
+    """Every valid pixel of the key frame's depth image as a 3D point (camera frame), minus flying pixels."""
+    d, scale, Kd = depths[kf_id]
+    z = d.astype(np.float32) * scale
+    valid = (z > args.min_depth) & (z < args.max_depth)
+    # Flying pixels: stereo depth smears across object edges. Drop pixels whose depth differs from a
+    # neighbour by more than --edge (fraction of the depth).
+    zp = np.pad(z, 1, mode="edge"); jump = np.zeros_like(z)
+    for dy, dx in ((0, 1), (2, 1), (1, 0), (1, 2)):
+        jump = np.maximum(jump, np.abs(zp[dy:dy + z.shape[0], dx:dx + z.shape[1]] - z))
+    valid &= jump < args.edge * np.maximum(z, 1e-3)
+    if args.stride > 1:
+        sub = np.zeros_like(valid); sub[::args.stride, ::args.stride] = True; valid &= sub
+    v, u = np.nonzero(valid); zz = z[v, u].astype(np.float64)
+    fx, fy, cx, cy = Kd[0, 0], Kd[1, 1], Kd[0, 2], Kd[1, 2]
+    return np.column_stack(((u - cx) * zz / fx, (v - cy) * zz / fy, zz))
+
+# --- colour each key frame's points, merging on the --cell grid as we go ---
+cell = args.cell if args.cell is not None else (0.005 if args.full_depth else 0.01)
+OFF = 1 << 20  # voxel index offset, so keys pack into one int64 (range +-5 km at 5 mm)
+acc = None     # (sorted unique keys, sum xyz, sum rgb, count)
+pending = []   # (keys, xyz, rgb) not merged yet
+raw_points = 0
+
+def merge(pend, acc):
+    k = np.concatenate([p[0] for p in pend]); x = np.concatenate([p[1] for p in pend]); c = np.concatenate([p[2] for p in pend])
+    n0 = np.ones(len(k), np.int64)
+    if acc is not None:  # previous result holds sums and counts; adding them in keeps the averages right
+        k = np.concatenate([acc[0], k]); x = np.concatenate([acc[1], x]); c = np.concatenate([acc[2], c])
+        n0 = np.concatenate([acc[3], n0])
+    uk, inv = np.unique(k, return_inverse=True); inv = inv.ravel(); n = len(uk)
+    sx = np.stack([np.bincount(inv, x[:, d], n) for d in range(3)], 1)
+    sc = np.stack([np.bincount(inv, c[:, d], n) for d in range(3)], 1)
+    return uk, sx, sc, np.bincount(inv, n0, n).astype(np.int64)
+
+keys_all, xyz_all, rgb_all = [], [], []  # only used with --cell 0
 img_cache = {}
 used = skipped = 0
 for kf_id, (M, t) in final.items():
-    p = clouds.get(kf_id)
+    if args.full_depth:
+        if kf_id not in depths: continue
+        p = depth_points(kf_id)
+    else:
+        p = clouds.get(kf_id)
     if p is None or not len(p): continue
     i = int(np.argmin(np.abs(col_t - t)))
     if abs(col_t[i] - t) > args.max_dt: skipped += 1; continue
@@ -105,23 +160,24 @@ for kf_id, (M, t) in final.items():
     if not len(p): continue
     rgb = img[uv[:, 1], uv[:, 0]].astype(np.float64)
     w = p @ M[:3, :3].T + M[:3, 3]
-    if cell > 0: keys_all.append(np.floor(w / cell).astype(np.int64))
-    xyz_all.append(w); rgb_all.append(rgb)
-    used += 1
+    raw_points += len(w); used += 1
+    if cell > 0:
+        q = np.floor(w / cell).astype(np.int64) + OFF
+        pending.append(((q[:, 0] << 42) | (q[:, 1] << 21) | q[:, 2], w, rgb))
+        if sum(len(x[0]) for x in pending) > 8_000_000:
+            acc = merge(pending, acc); pending = []
+            print(f"  {used} key frames, {raw_points:,} raw points -> {len(acc[0]):,} merged", flush=True)
+    else:
+        xyz_all.append(w); rgb_all.append(rgb)
 
-if not xyz_all: sys.exit("no points could be coloured (check the colour timestamps against the key frames)")
-xyz = np.concatenate(xyz_all); rgb = np.concatenate(rgb_all)
+if not used: sys.exit("no points could be coloured (check the colour timestamps against the key frames)")
 if cell > 0:
-    keys = np.concatenate(keys_all)
-    _, inv, cnt = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
-    inv = inv.ravel()
-    n = len(cnt)
-    sx = np.zeros((n, 3)); sc = np.zeros((n, 3))
-    for d in range(3):
-        sx[:, d] = np.bincount(inv, xyz[:, d], n); sc[:, d] = np.bincount(inv, rgb[:, d], n)
+    if pending: acc = merge(pending, acc)
+    _, sx, sc, cnt = acc
     P = (sx / cnt[:, None]).astype(np.float32); C = np.clip(np.round(sc / cnt[:, None]), 0, 255).astype(np.uint8)
 else:  # --cell 0: keep every point from every key frame (large, overlapping)
-    P = xyz.astype(np.float32); C = np.clip(np.round(rgb), 0, 255).astype(np.uint8)
+    P = np.concatenate(xyz_all).astype(np.float32); C = np.clip(np.round(np.concatenate(rgb_all)), 0, 255).astype(np.uint8)
+print(f"{raw_points:,} raw points merged into {len(P):,} at {cell * 1000:.0f} mm", flush=True)
 
 # drop stray far points like sai-cli does (99th percentile distance x 1.5)
 d2 = (P.astype(np.float64) ** 2).sum(1); keep = d2 < np.quantile(d2, 0.99) * 1.5 ** 2
