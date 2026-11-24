@@ -54,8 +54,9 @@ Walk around with the camera, then build a dense coloured point cloud of the room
 python sai_record_colour.py <camera IP> scans\room_1 90 30
 # 2. Set the IMU orientation (BMI270 on newer units, BNO086 on older ones)
 python sai_fix_recording.py scans\room_1 --imu BMI270
-# 3. Build the colour point cloud (a few minutes). --cell sets the merge grid in metres.
-python sai_colourize.py scans\room_1 scans\room_1_out\colour.ply
+# 3. Build the colour point cloud (a few minutes). --full-depth uses every depth pixel (~12x denser);
+#    --cell sets the merge grid in metres, --stride 2 is faster with fewer points.
+python sai_colourize.py scans\room_1 scans\room_1_out\colour.ply --full-depth
 # 4. View it (V looks through the recording camera, Space plays the walk back)
 python view_ply_maya.py scans\room_1_out\colour.ply
 ```
