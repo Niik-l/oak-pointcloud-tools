@@ -12,10 +12,23 @@ import numpy as np, depthai as dai, spectacularAI, rerun as rr
 ap = argparse.ArgumentParser()
 ap.add_argument("ip"); ap.add_argument("--record", help="also save raw data here for offline reprocessing")
 ap.add_argument("--voxel", type=float, default=0.02, help="downsample each key frame's points to this size (m)")
+ap.add_argument("--imu", type=str.upper, choices=["BNO086", "BMI270", "BMI270B"], help="override the IMU type (normally read from the camera)")
 args = ap.parse_args()
 
-# IMU -> left camera, in Spectacular AI's IMU axes (measured on a test unit; same board for all PoE Pro units)
-IMU_TO_CAM_LEFT = [[0, -1, 0, 0.052015], [-1, 0, 0, 0.0136676], [0, 0, -1, 0.0021309], [0, 0, 0, 1]]
+# IMU -> left camera, in Spectacular AI's IMU axes (for the BNO086 it remaps raw (x,y,z) to (-y, x, z)).
+# Measured 2026-11 with two still poses (upright, lens-down) using tools\imu_gravity.py. The two IMU chips
+# used on this board are mounted differently:
+#   BNO086 (older units): raw -> camera = (-x, +y, -z)
+#   BMI270 (newer units): raw -> camera = (+y, +x, -z)
+# The translation (IMU position) was measured on a BNO086 unit; a few mm off doesn't matter much.
+_T = [0.052015, 0.0136676, 0.0021309]
+IMU_TO_CAM_LEFT = {
+    "BNO086": [[0, -1, 0, _T[0]], [-1, 0, 0, _T[1]], [0, 0, -1, _T[2]], [0, 0, 0, 1]],
+    # Spectacular AI does not remap the BMI270's axes, so its measurement applies directly
+    # (confirmed by a good live scan on a BMI270 unit, 2026-11-24).
+    "BMI270": [[0, 1, 0, _T[0]], [1, 0, 0, _T[1]], [0, 0, -1, _T[2]], [0, 0, 0, 1]],
+}
+IMU_TO_CAM_LEFT["BMI270B"] = IMU_TO_CAM_LEFT["BMI270"]  # old test name
 
 rr.init("OAK live scan")
 # Own port, so it always opens a fresh window instead of joining a Rerun window that's already open.
@@ -69,7 +82,6 @@ config.useSlam = True
 config.parameterSets.append("point-cloud")
 if args.record: config.recordingFolder = args.record
 vio = spectacularAI.depthai.Pipeline(pipeline, config, on_mapping)
-vio.imuToCameraLeft = IMU_TO_CAM_LEFT
 
 alive = [True]
 def watch_viewer():  # stop when the Rerun window is closed
@@ -81,7 +93,13 @@ def watch_viewer():  # stop when the Rerun window is closed
 threading.Thread(target=watch_viewer, daemon=True).start()
 
 trail = []; n = 0; t0 = time.time(); last_status = None
-with dai.Device(pipeline, dai.DeviceInfo(args.ip)) as device, vio.startSession(device) as session:
+with dai.Device(pipeline, dai.DeviceInfo(args.ip)) as device:
+  imu_type = args.imu or str(device.getConnectedIMU()).upper()
+  if imu_type not in IMU_TO_CAM_LEFT:
+      sys.exit(f"Unknown IMU '{imu_type}'. Pass --imu BNO086 or --imu BMI270.")
+  print("IMU:", imu_type, flush=True)
+  vio.imuToCameraLeft = IMU_TO_CAM_LEFT[imu_type]
+  with vio.startSession(device) as session:
     print("scanning: hold still 3 s, then move slowly. Close the Rerun window to stop.", flush=True)
     try:
         while alive[0]:

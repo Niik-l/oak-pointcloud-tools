@@ -33,13 +33,45 @@ Install what a tool needs into a Python 3.12 environment: `pip install depthai==
 | `live_pointcloud_rerun.py` | Live coloured point cloud in the Rerun viewer. |
 | `live_person_cloud.py` | Live depth-keyed "person" point cloud (near/far key, colour/depth/tint styles), optional `.ply` saving. |
 | `capture_pointcloud.py` | Saves colour, left/right, depth and a coloured `.ply` point cloud. |
+| `view_ply_maya.py` | Point cloud viewer with **Maya-style navigation** (Alt + mouse buttons, turntable tumble, F to pivot). Ceiling/floor clipping, point size, colour ramps, and for colour scans the camera path with look-through-camera playback. Needs `pyvista`. |
 | `view_ply.py`, `view_pointclouds.py` | Open saved `.ply` point clouds in Rerun. |
 | `diagnose_breathing.py` | Records per-frame depth statistics to track down a "breathing" point cloud. |
 | `imu_gravity.py` | Averages the accelerometer while the camera sits still, to work out the IMU orientation. |
-| `sai_record.py`, `sai_fix_recording.py`, `sai_live_scan.py` | Spectacular AI recording and live room scanning. The fix script corrects the IMU orientation for the OAK-D Pro PoE board (NG9097), which Spectacular AI doesn't know. |
+| `sai_live_scan.py` | Live room scan with Spectacular AI: the map builds up in Rerun as you walk. Detects the IMU type and sets its orientation. |
+| `sai_record.py`, `sai_record_colour.py` | Record a scan for offline processing (denser than live). The colour version also records the colour camera, JPEG-compressed on the camera so the stereo frame rate isn't affected. Optional start delay with beeps, for recording away from the PC. |
+| `sai_fix_recording.py` | Sets the IMU orientation in a recording (`--imu BNO086` or `--imu BMI270`). |
+| `sai_colourize.py` | Turns a colour recording into a dense point cloud in **real colour**, plus the camera path. Replaces `sai-cli process` for colour scans. |
 | `flash_bootloader_usb.py` | Flashes the NETWORK bootloader bundled with your DepthAI version over USB, with the camera in USB recovery mode (on a programming board). Usage: `flash_bootloader_usb.py <MX ID>`. **This writes to the camera's flash.** Read it first and use it at your own risk. |
 
 Each script's usage is at the top of the file. Close OAK Viewer before running any of them, since only one program can use the camera at a time.
+
+## Room scanning in colour (Spectacular AI)
+
+Walk around with the camera, then build a dense coloured point cloud of the room. Spectacular AI is free for non-commercial use only. It needs its own Python environment with DepthAI v2: `pip install spectacularAI depthai==2.33.0.0 opencv-python`. The viewer needs `pip install pyvista` in your main environment.
+
+```
+# 1. Record: 30 s to get into position, then 90 s. Three beeps = recording (hold still 3 s, then move slowly), two = done.
+python sai_record_colour.py <camera IP> scans\room_1 90 30
+# 2. Set the IMU orientation (BMI270 on newer units, BNO086 on older ones)
+python sai_fix_recording.py scans\room_1 --imu BMI270
+# 3. Build the colour point cloud (a few minutes). --cell sets the merge grid in metres.
+python sai_colourize.py scans\room_1 scans\room_1_out\colour.ply
+# 4. View it (V looks through the recording camera, Space plays the walk back)
+python view_ply_maya.py scans\room_1_out\colour.ply
+```
+
+For grey scans use `sai_record.py`, the same fix step, then `sai-cli process <folder> <folder>_out\cloud.ply`. Create the `_out` folder first, because `sai-cli` fails without it.
+
+**IMU orientation.** Spectacular AI doesn't know this board (NG9097), and two IMU chips are fitted to it, mounted differently. The orientations were measured with `imu_gravity.py` in two still poses (upright, lens-down):
+
+| IMU | Raw axes to camera axes | Matrix in Spectacular AI's IMU axes |
+|---|---|---|
+| BNO086 (older units) | (-x, +y, -z) | `[[0,-1,0],[-1,0,0],[0,0,-1]]` (SAI remaps this chip's axes) |
+| BMI270 (newer units) | (+y, +x, -z) | `[[0,1,0],[1,0,0],[0,0,-1]]` (no remap) |
+
+The live scan reads the IMU type from the camera. If your scan smears or the path jumps around, the orientation is wrong for your unit, so measure it with `imu_gravity.py`.
+
+**Rerun window doesn't open?** Rerun uses ports 9876/9877. If another program is listening there (Blender add-ons often do), the scripts send their data to it and no window appears. Close that program first.
 
 ## Licence
 

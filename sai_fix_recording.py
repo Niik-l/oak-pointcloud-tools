@@ -1,6 +1,10 @@
 r"""Fix a Spectacular AI recording from an OAK-D Pro PoE (board NG9097) before processing.
 
-Usage: tools\sai_env\Scripts\python.exe tools\sai_fix_recording.py <recording folder> [bias_x bias_y bias_z]
+Usage: tools\sai_env\Scripts\python.exe tools\sai_fix_recording.py <recording folder> [--imu BNO086|BMI270] [bias_x bias_y bias_z]
+
+BMI270 units (most newer cameras): raw -> camera = (+y, +x, -z), applied without remapping, so
+  imuToCamera rotation = [[0,1,0],[1,0,0],[0,0,-1]]; default bias 0 (its offsets measured about 0.2 m/s^2).
+BNO086 units (older):
 
 Spectacular AI doesn't know board NG9097 and assumes the USB OAK-D's IMU orientation, which is
 180 degrees off on this board (upside down and backwards). Measured on a test unit on 2026-11-07 with two
@@ -14,9 +18,18 @@ Originals are kept as *.orig.
 """
 import json, os, shutil, sys
 
-rec = sys.argv[1]
-bias = [float(v) for v in sys.argv[2:5]] if len(sys.argv) >= 5 else [1.21, -0.77, -0.95]
-R = [[0, -1, 0], [-1, 0, 0], [0, 0, -1]]
+argv = sys.argv[1:]
+imu = "BNO086"
+if "--imu" in argv:
+    i = argv.index("--imu"); imu = argv[i + 1].upper(); del argv[i:i + 2]
+if imu not in ("BNO086", "BMI270"): sys.exit("--imu must be BNO086 or BMI270")
+rec = argv[0]
+if imu == "BMI270":
+    R = [[0, 1, 0], [1, 0, 0], [0, 0, -1]]; default_bias = [0.0, 0.0, 0.0]
+else:
+    R = [[0, -1, 0], [-1, 0, 0], [0, 0, -1]]; default_bias = [1.21, -0.77, -0.95]
+bias = [float(v) for v in argv[1:4]] if len(argv) >= 4 else default_bias
+print("IMU:", imu)
 
 cal_p, dat_p = os.path.join(rec, "calibration.json"), os.path.join(rec, "data.jsonl")
 for p in (cal_p, dat_p):
