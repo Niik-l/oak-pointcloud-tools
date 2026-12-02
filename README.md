@@ -21,6 +21,8 @@ You need: the camera, its M12-to-RJ45 cable, a PoE switch or injector, and Touch
 
 You can also give the camera directly: `start_demo.bat 192.168.1.50` (IP) or `start_demo.bat <MX ID>`.
 
+**On a Mac:** double-click **`start_demo_mac.command`** in the `touchdesigner` folder. The first time, macOS may block it: right-click it, choose **Open**, then **Open** again. It sets up Python by itself (fetching Python 3.12 if needed), finds the camera, opens TouchDesigner and copies the builder command. In TouchDesigner, open the Textport (**Option+T**, or Dialogs > Textport and DATs), press **Cmd+V** and **Return**. Leave the Terminal window open while you use it. If macOS asks to let Terminal find devices on the local network, click **Allow**. (Written for macOS but not yet tested on a Mac.)
+
 The scene has controls for cropping, point shapes, colour ramps, relighting, bloom, ghost trails, an orbit camera and a "House of Cards" preset. See [touchdesigner/README.md](touchdesigner/README.md) for the controls, the network layout and the manual steps.
 
 ## Other tools
@@ -41,6 +43,7 @@ Install what a tool needs into a Python 3.12 environment: `pip install depthai==
 | `sai_record.py`, `sai_record_colour.py` | Record a scan for offline processing (denser than live). The colour version also records the colour camera, JPEG-compressed on the camera so the stereo frame rate isn't affected. Optional start delay with beeps, for recording away from the PC. |
 | `sai_fix_recording.py` | Sets the IMU orientation in a recording (`--imu BNO086` or `--imu BMI270`). |
 | `sai_colourize.py` | Turns a colour recording into a dense point cloud in **real colour**, plus the camera path. Replaces `sai-cli process` for colour scans. |
+| `sai_fuse.py` | Alternative to `sai_colourize.py`: merges the depth frames into one surface (TSDF fusion, like handheld 3D scanners) and writes a coloured point cloud plus a mesh. `--refine` lines up overlapping frames with ICP first. Needs `open3d`. M in the viewer switches between surface and points. |
 | `flash_bootloader_usb.py` | Flashes the NETWORK bootloader bundled with your DepthAI version over USB, with the camera in USB recovery mode (on a programming board). Usage: `flash_bootloader_usb.py <MX ID>`. **This writes to the camera's flash.** Read it first and use it at your own risk. |
 
 Each script's usage is at the top of the file. Close OAK Viewer before running any of them, since only one program can use the camera at a time.

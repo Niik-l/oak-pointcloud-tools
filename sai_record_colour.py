@@ -1,6 +1,13 @@
 r"""Record a Spectacular AI session (dense: grey stereo + depth + IMU) PLUS the colour camera, for colour scans.
 
-Usage: tools\sai_env\Scripts\python.exe tools\sai_record_colour.py <camera IP or MX id> <output folder> [seconds] [delay seconds]
+Usage: tools\sai_env\Scripts\python.exe tools\sai_record_colour.py <camera IP or MX id> <output folder> [seconds] [delay seconds] [--ir 800] [--lock-colour] [--max-exposure-ms 8]
+
+--ir <mA> turns on the OAK-D Pro's IR dot projector (0-1200 mA). The dots give the stereo cameras texture on
+plain walls and ceilings, so the depth should be denser and less noisy indoors. The colour camera has an IR-cut
+filter, so the dots should not show in the colour frames (check the first scan).
+--lock-colour locks the colour camera's exposure and white balance after the first 2.5 s (while you hold still),
+so the same wall has the same brightness from every view. Leave it off if you walk between very bright and dark areas.
+--max-exposure-ms caps the colour exposure (default 8 ms) to keep colour frames sharp while walking.
 
 The colour camera runs alongside at 1280x720, 15 fps, compressed to JPEG on the camera (so it doesn't slow the
 stereo cameras down), with focus locked at the calibrated lens position. Saved into the output folder:
@@ -16,6 +23,15 @@ except ImportError:
     beep = lambda n, f=0: None
 import depthai as dai, spectacularAI
 
+argv = sys.argv[1:]
+ir = 0.0; max_exp_ms = 8.0; lock_colour = False
+if "--ir" in argv:
+    k = argv.index("--ir"); ir = float(argv[k + 1]); del argv[k:k + 2]
+if "--max-exposure-ms" in argv:
+    k = argv.index("--max-exposure-ms"); max_exp_ms = float(argv[k + 1]); del argv[k:k + 2]
+if "--lock-colour" in argv:
+    argv.remove("--lock-colour"); lock_colour = True
+sys.argv = [sys.argv[0]] + argv
 mx, out = sys.argv[1], sys.argv[2]
 secs = float(sys.argv[3]) if len(sys.argv) > 3 else 600
 delay = float(sys.argv[4]) if len(sys.argv) > 4 else 0
@@ -56,19 +72,23 @@ xi = pipeline.create(dai.node.XLinkIn); xi.setStreamName("rgbctrl"); xi.out.link
 n_col = 0
 with dai.Device(pipeline, dai.DeviceInfo(mx)) as device, vio.startSession(device) as session:
     cal = device.readCalibration()
+    if ir > 0:
+        device.setIrLaserDotProjectorBrightness(ir); print(f"IR dot projector on ({ir:.0f} mA)", flush=True)
     cal.eepromToJsonFile(os.path.join(out, "oak_calibration.json"))
     ctrl = dai.CameraControl()
     lens = cal.getLensPosition(dai.CameraBoardSocket.CAM_A)
     if lens: ctrl.setManualFocus(lens)
     ctrl.setAntiBandingMode(dai.CameraControl.AntiBandingMode.MAINS_60_HZ)
-    device.getInputQueue("rgbctrl").send(ctrl)
+    if max_exp_ms > 0: ctrl.setAutoExposureLimit(int(max_exp_ms * 1000))  # less motion blur while walking
+    ctrl_q = device.getInputQueue("rgbctrl")
+    ctrl_q.send(ctrl)
     q = device.getOutputQueue("rgbjpg", maxSize=30, blocking=False)
     csv = open(os.path.join(out, "colour_frames.csv"), "w")
     csv.write("seq,host_time_s,device_time_s\n")
 
     print(f"recording to {out} for up to {secs:.0f} s (Ctrl+C to stop); colour focus locked at {lens}", flush=True)
     beep(3)  # recording: hold still 3 s, then move slowly
-    t0 = time.time(); last_print = 0
+    t0 = time.time(); last_print = 0; locked = False
     try:
         while time.time() - t0 < secs:
             for pkt in q.tryGetAll():
@@ -77,12 +97,16 @@ with dai.Device(pipeline, dai.DeviceInfo(mx)) as device, vio.startSession(device
                     f.write(bytes(pkt.getData()))
                 csv.write(f"{seq},{pkt.getTimestamp().total_seconds():.6f},{pkt.getTimestampDevice().total_seconds():.6f}\n")
                 n_col += 1
+            if lock_colour and not locked and time.time() - t0 > 2.5:
+                lk = dai.CameraControl(); lk.setAutoExposureLock(True); lk.setAutoWhiteBalanceLock(True)
+                ctrl_q.send(lk); locked = True; print("colour exposure and white balance locked", flush=True)
             el = int(time.time() - t0)
             if el >= last_print + 10:
                 last_print = el; print(f"{el} s, {n_col} colour frames", flush=True)
             time.sleep(0.01)
     except KeyboardInterrupt:
         pass
-    csv.close()
+    csv.close(); t_stop = time.time()
 beep(2, 600)
-print(f"stopped: {n_col} colour frames", flush=True)
+el = max(t_stop - t0, 1e-3)
+print(f"stopped: {n_col} colour frames in {el:.0f} s ({n_col / el:.1f} fps, expected ~{COLOUR_FPS})", flush=True)

@@ -12,6 +12,7 @@ Keys:
   F   set the pivot to the point under the mouse and fly to it
   A   frame the whole cloud (ignores stray far-away points)
   C   colour mode: the file's colours / ramp by height / ramp by distance
+  M   meshes (sai_fuse.py): surface / points
   + / -   bigger / smaller points
   Up / Down          raise / lower the ceiling clip (lower it to hide the roof and see inside)
   PageUp / PageDown  raise / lower the floor clip
@@ -59,6 +60,10 @@ modes = ([("original colour", dict(scalars=rgb, rgb=True))] if rgb else [("white
 ]
 mode = [0]
 actor = [None]
+# Meshes (e.g. fused_mesh.ply from sai_fuse.py) show as a surface; M switches to points and back.
+has_faces = isinstance(cloud, pv.PolyData) and cloud.faces.size > 0
+surface = [has_faces]
+if has_faces: print(f"mesh: {cloud.n_cells:,} triangles (M: surface / points)")
 
 # Height clipping (ceiling / floor), in metres along the up axis. At the slider ends nothing is cut.
 h_lo, h_hi = float(lo[up_axis]), float(hi[up_axis])
@@ -70,6 +75,7 @@ def visible_cloud():
     if clip["top"] < h_hi - 1e-6: mask &= h <= clip["top"]
     if clip["bot"] > h_lo + 1e-6: mask &= h >= clip["bot"]
     if mask.all(): return cloud
+    if surface[0]: return cloud.extract_points(mask, adjacent_cells=False)
     sub = pv.PolyData(pts[mask])
     for k in cloud.point_data.keys(): sub.point_data[k] = np.asarray(cloud.point_data[k])[mask]
     return sub
@@ -81,13 +87,21 @@ def show_mode(announce=True):
     data = visible_cloud()
     if data.n_points == 0:
         actor[0] = None; pl.render(); return
-    actor[0] = pl.add_points(data, point_size=size_now, render_points_as_spheres=False,
-                             show_scalar_bar=False, reset_camera=False, **kw)
+    if surface[0]:
+        actor[0] = pl.add_mesh(data, show_scalar_bar=False, reset_camera=False, ambient=0.35, diffuse=0.75, **kw)
+        actor[0].GetProperty().SetPointSize(size_now)
+    else:
+        actor[0] = pl.add_points(data, point_size=size_now, render_points_as_spheres=False,
+                                 show_scalar_bar=False, reset_camera=False, **kw)
     if announce: print("colour:", name, flush=True)
     pl.render()
 
 def next_mode():
     mode[0] = (mode[0] + 1) % len(modes); show_mode()
+
+def toggle_surface():
+    if not has_faces: return
+    surface[0] = not surface[0]; print("showing", "surface" if surface[0] else "points", flush=True); show_mode(False)
 
 show_mode()
 # Terrain style = Maya-like turntable: left tumble (up stays up), middle pan, right/scroll dolly.
@@ -248,6 +262,7 @@ pl.add_key_event("Prior", lambda: set_clip("bot", clip["bot"] + step_m))   # Pag
 pl.add_key_event("Next", lambda: set_clip("bot", clip["bot"] - step_m))    # Page Down
 
 pl.add_key_event("c", next_mode)
+pl.add_key_event("m", toggle_surface); pl.add_key_event("M", toggle_surface)
 pl.add_key_event("C", next_mode)
 
 pl.add_key_event("a", frame_all)
@@ -255,7 +270,7 @@ pl.add_key_event("A", frame_all)
 pl.add_key_event("plus", lambda: size(1)); pl.add_key_event("equal", lambda: size(1))
 pl.add_key_event("minus", lambda: size(-1))
 # "f" (fly to the point under the mouse) is built in; it moves the pivot there, like Maya's F.
-pl.add_text("Alt+LMB tumble   Alt+MMB track   Alt+RMB/scroll dolly\nF pivot to point   A frame all   C colour mode   +/- point size\n"
+pl.add_text("Alt+LMB tumble   Alt+MMB track   Alt+RMB/scroll dolly\nF pivot to point   A frame all   C colour mode   +/- point size   M surface/points\n"
             "Up/Down ceiling clip   PgUp/PgDn floor clip (or the sliders)   T camera path\n"
             "V look through camera   Space play/pause   Left/Right step   Timeline slider scrubs",
             position="lower_left", font_size=8, color="#bbbbbb")
